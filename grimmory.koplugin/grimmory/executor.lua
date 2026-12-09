@@ -114,7 +114,8 @@ local function wrap_coroutine(func)
     return coroutine.resume(co)
 end
 
----@return bool enabled_wifi
+---@return boolean enabled_wifi true when we turned WiFi on (and should turn it off)
+---@return boolean connected
 local function enable_wifi(timeout)
     if timeout == nil then
         timeout = 45
@@ -122,13 +123,13 @@ local function enable_wifi(timeout)
 
     if NetworkManager:isWifiOn() and NetworkManager:isConnected() then
         logger:dbg("WiFi is already Active")
-        return false
+        return false, true
     end
 
     if not Device:hasWifiToggle() then
         -- Clean up standby before continuing.
         logger:err("Requested with wifi but cannot enable")
-        return false
+        return false, NetworkManager:isConnected()
     end
 
     local running_coroutine = coroutine.running()
@@ -178,14 +179,16 @@ local function enable_wifi(timeout)
 
             -- Clean up the connection the same as `NetworkManager:enableWifi` would
             pcall(NetworkManager, NetworkManager._abortWifiConnection, NetworkManager)
-            return false
+            return false, false
         end
 
         -- "EBUSY" (16) means we are either waiting for connectivity
         -- or just tried to disable?
         if result == 16 then
-            logger:err("Failed to turn on wifi: EBUSY")
-            return false
+            -- Someone else is already connecting; wait for that instead,
+            -- but it is not ours to turn off afterwards.
+            logger:dbg("WiFi connection already pending (EBUSY), waiting")
+            wifi_needs_disable = false
         end
     end
 
@@ -199,8 +202,8 @@ local function enable_wifi(timeout)
         coroutine.yield()
     end
 
-    logger:dbg("Continuing after wifi")
-    return wifi_needs_disable
+    logger:dbg("Continuing after wifi, connected:", connectivity_result)
+    return wifi_needs_disable, connectivity_result == true
 end
 
 ---@alias GrimmoryRunnableProgressCallback function(state: any, terminate: function): bool
@@ -230,9 +233,26 @@ function GrimmoryExecutor:background(callback, with_wifi)
             -- We want the executor to attempt to connect to wifi before it runs
             -- anything, and if it turns this on we should disable it afterwards, too.
             local wifi_needs_disable = false
+            local connected = true
             if with_wifi then
                 logger:dbg("Execution requested WiFi")
-                wifi_needs_disable = enable_wifi()
+                wifi_needs_disable, connected = enable_wifi()
+            else
+                local check_ok, is_connected = pcall(function()
+                    return NetworkManager:isConnected()
+                end)
+                -- If the check itself fails, try anyway (previous behavior).
+                connected = not check_ok or is_connected == true
+            end
+
+            if not connected then
+                -- Do not run network work (and hang on timeouts) without a network.
+                logger:warn("WiFi did not connect, skipping background work")
+                UIManager:allowStandby()
+                if wifi_needs_disable then
+                    NetworkManager:turnOffWifi()
+                end
+                return false, "No connectivity"
             end
 
             if was_terminated then

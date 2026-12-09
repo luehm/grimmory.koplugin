@@ -1,40 +1,12 @@
 local Event = require("ui/event")
+local UIManager = require("ui/uimanager")
 local util = require("util")
 local md5 = require("ffi/sha2").md5
 
 local GrimmoryLogger = require("grimmory/logger")
+local ProgressReconciler = require("grimmory/reading/progress_reconciler")
 
 local logger = GrimmoryLogger:new()
-
----@param progress_a ReadingSessionProgress | nil
----@param progress_b ReadingSessionProgress | nil
----@return number comparison
-local function compareProgress(progress_a, progress_b)
-    if progress_a == nil and progress_b == nil then
-        return 0
-    elseif progress_b == nil then
-        return -1
-    elseif progress_a == nil then
-        return 1
-    end
-
-    -- If the two progress values are very close to each other just say they're
-    -- the same.
-    if progress_b.end_xpointer ~= nil and progress_b.end_xpointer == progress_a.end_xpointer then
-        return 0
-    elseif math.abs(progress_b.end_progress - progress_a.end_progress) < 0.01 then
-        return 0
-    end
-
-    -- Otherwise, suggest if newer.
-    if progress_a.end_time == progress_b.end_time then
-        return 0
-    elseif progress_a.end_time < progress_b.end_time then
-        return 1
-    else
-        return -1
-    end
-end
 
 ---@class ReadingProgressManager
 ---@field ui any
@@ -54,39 +26,137 @@ function ReadingProgressManager:new(o)
     return o
 end
 
-function ReadingProgressManager:getNewerProgressForBook(book_path)
-    -- Skip most recent session
-    local local_progress = self:getLocalProgressForBook(book_path)
-    local remote_name, remote_id, remote_progress = self:getRemoteProgressForBook(book_path)
+---@class ProgressReconcileResult
+---@field action ProgressReconcileAction
+---@field book_id integer
+---@field book_path string
+---@field local_progress ReadingSessionProgress | nil
+---@field remote_progress ReadingSessionProgress | nil
 
-    if compareProgress(local_progress, remote_progress) <= 0 then
-        logger:dbg("No new progress for book:", book_path)
-        return nil, nil, nil
+---Compare local and remote progress against the last agreed position.
+---@param book_path string
+---@return boolean ok false when Grimmory could not be reached
+---@return ProgressReconcileResult | nil result
+function ReadingProgressManager:reconcile(book_path)
+    local book_ok, book_id = self.repository:upsertBook(book_path)
+
+    if not book_ok or book_id == nil then
+        return false, nil
     end
 
-    return remote_name, remote_id, remote_progress
+    local remote_ok, remote_progress = self:getRemoteProgressForBook(book_path)
+
+    if not remote_ok then
+        -- Never decide anything (especially never push) blind.
+        return false, nil
+    end
+
+    -- Include events from this very second (e.g. the session start that
+    -- was just recorded when the book opened or the device woke).
+    local _, local_progress = self.repository:getReadingProgress(book_id, os.time() + 1)
+    local base_ok, base = self.repository:getProgressBase(book_id)
+
+    if not base_ok then
+        return false, nil
+    end
+
+    local action = ProgressReconciler.decide(local_progress, remote_progress, base)
+
+    logger:dbg("Progress reconcile for", book_path, "->", action)
+
+    if action == "adopt" or action == "none" then
+        -- In agreement: record both sides (also captures a local side that
+        -- was left unknown after a pull).
+        self.repository:setProgressBase(book_id, local_progress, remote_progress)
+    end
+
+    return true, {
+        action = action,
+        book_id = book_id,
+        book_path = book_path,
+        local_progress = local_progress,
+        remote_progress = remote_progress,
+    }
 end
 
----@return ReadingSessionProgress | nil progress
-function ReadingProgressManager:getLocalProgressForBook(book_path)
-    local ok, book_id = self.repository:upsertBook(book_path)
+---The user chose the remote position for the open book.
+---@param result ProgressReconcileResult
+function ReadingProgressManager:acceptRemoteProgress(result)
+    -- The local side is unknown until the reader has moved there.
+    self.repository:setProgressBase(result.book_id, nil, result.remote_progress)
+    self:applyProgress(result.remote_progress)
 
-    if not ok or book_id == nil then
+    -- Capture where this device actually landed (its pagination differs
+    -- from the other device's) once the jump has rendered, so reading on
+    -- from here counts as a local move and gets pushed.
+    UIManager:scheduleIn(1, function()
+        local position = self:getOpenBookPosition(result.book_path)
+
+        if position then
+            self.repository:setProgressBase(result.book_id, position, result.remote_progress)
+        end
+    end)
+end
+
+---Current position of the open book, in the same shape as local history.
+---@param book_path string
+---@return ReadingSessionProgress | nil
+function ReadingProgressManager:getOpenBookPosition(book_path)
+    local recorder = self.reading_recorder
+
+    if recorder:getOpenBookPath() ~= book_path then
         return nil
     end
 
-    if self.ui.document and book_path == self.ui.document.file then
-        -- This is a bit of a hack to handle the fact that the page event
-        -- is fired before the reader is ready.
-        -- Look back 30 seconds so the "current" session isn't counted
-        local _, progress = self.repository:getReadingProgress(book_id, os.time() - 30)
+    local page = recorder:getOpenBookCurrentPage()
+    local page_count = recorder:getOpenBookTotalPages()
 
-        return progress
-    else
-        local _, progress = self.repository:getReadingProgress(book_id)
+    return {
+        end_page = page,
+        end_progress = page_count > 0 and (page / page_count) * 100 or 0,
+        end_xpointer = recorder:getOpenBookXPointer(),
+    }
+end
 
-        return progress
+---The user chose to keep this device's position. Recording the remote
+---position as the base makes the local position count as "moved", so the
+---next sync pushes it.
+---@param result ProgressReconcileResult
+function ReadingProgressManager:keepLocalProgress(result)
+    self.repository:setProgressBase(result.book_id, result.remote_progress, result.remote_progress)
+    -- Make sure the book is picked up by the next sync's pending check.
+    self.repository:updateBookSyncTimestamp(result.book_id, "progress", 0)
+end
+
+---Apply remote progress to a book that is not open. Open books are
+---handled in the UI process, which can prompt the user.
+---@param book_path string
+function ReadingProgressManager:pullProgressForClosedBook(book_path)
+    if self.ui and self.ui.document and self.ui.document.file == book_path then
+        logger:dbg("Book is open, leaving progress for the reader to reconcile:", book_path)
+        return
     end
+
+    local ok, result = self:reconcile(book_path)
+
+    if not ok or result == nil or result.action ~= "pull" then
+        return
+    end
+
+    self.doc_metadata:setProgress(
+        book_path,
+        result.remote_progress.end_progress,
+        result.remote_progress.end_xpointer,
+        result.remote_progress.end_page
+    )
+
+    -- Local side is captured the next time the book is opened.
+    self.repository:setProgressBase(result.book_id, nil, result.remote_progress)
+
+    -- Local reading history still points at the old position until the
+    -- book is opened again; stop the next sync from pushing it.
+    local end_time = result.local_progress and result.local_progress.end_time or os.time()
+    self.repository:updateBookSyncTimestamp(result.book_id, "progress", end_time)
 end
 
 ---@private
@@ -161,20 +231,19 @@ function ReadingProgressManager:pushRemoteProgress(progress)
     return ok, result
 end
 
----@return string | nil source_name
----@return string | nil source_id
----@return ReadingSessionProgress | nil progress
+---@return boolean ok false when the request failed (unreachable, auth, ...)
+---@return ReadingSessionProgress | nil progress nil when Grimmory has none
 function ReadingProgressManager:getRemoteProgressForBook(book_path)
     local koreader_auth_id, koreader_auth_secret = self:getCredentials()
 
     if koreader_auth_id == nil or koreader_auth_secret == nil then
-        logger:dbg("Skipping progress push because no credentials")
-        return nil, nil, nil
+        logger:dbg("Skipping progress pull because no credentials")
+        return false, nil
     end
 
     local partial_md5 = util.partialMD5(book_path)
     if partial_md5 == nil then
-        return nil, nil, nil
+        return false, nil
     end
 
     local ok, progress = self.api:getReadingProgress(
@@ -188,22 +257,19 @@ function ReadingProgressManager:getRemoteProgressForBook(book_path)
         self.koreader_auth_secret_md5 = nil
 
         logger:err("Failed to get progress")
-        return nil, nil, nil
+        return false, nil
     end
 
     if progress == nil then
         -- There's just no progress
-        return nil, nil, nil
+        return true, nil
     end
 
     if type(progress.percentage) ~= "number" then
         -- This is sometimes a `json.util.null` - perhaps if the record
         -- exists but has been reset?  The value is `null` in the JSON
-        return nil, nil, nil
+        return true, nil
     end
-
-    local source_name = progress.device or "Unknown Device"
-    local source_id = progress.device_id or ""
 
     local xpointer = nil
     local page = tonumber(progress.progress, 10)
@@ -220,9 +286,11 @@ function ReadingProgressManager:getRemoteProgressForBook(book_path)
         end_progress = progress.percentage * 100,
         end_page = page,
         end_xpointer = xpointer,
+        source_name = progress.device or "Unknown Device",
+        source_id = progress.device_id or "",
     }
 
-    return source_name, source_id, source_progress
+    return true, source_progress
 end
 
 ---@param progress ReadingSessionProgress

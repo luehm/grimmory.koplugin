@@ -417,19 +417,56 @@ function DialogManager:showProgressDialog(title, dismiss_callback, dismiss_text)
 end
 
 ---@param progress ReadingSessionProgress
-function DialogManager:showApplyProgressConfirmation(progress)
-    -- TODO:
+---@param result ProgressReconcileResult
+function DialogManager:showApplyProgressConfirmation(result)
+    local remote = result.remote_progress
+    local remote_percent = string.format("%.1f", tonumber(remote.end_progress) or 0)
 
-    -- Reading Progress is Available from Grimmory
-    -- Go to page 25 from 25 minutes ago?
+    local local_percent = nil
+    if result.local_progress then
+        local_percent = string.format("%.1f", tonumber(result.local_progress.end_progress) or 0)
+    end
+
+    local text
+    if result.action == "conflict" and local_percent then
+        text = T(
+            _("Reading position differs from Grimmory.\n\nGrimmory: %1% (%2)\nThis device: %3%"),
+            remote_percent,
+            remote.source_name or _("Unknown Device"),
+            local_percent
+        )
+    else
+        text = T(
+            _("Go to latest location %1% from Grimmory (%2)?"),
+            remote_percent,
+            remote.source_name or _("Unknown Device")
+        )
+    end
+
+    local other_buttons = nil
+    if local_percent then
+        other_buttons = {
+            {
+                {
+                    -- Explicit choice: the next sync pushes this position.
+                    text = T(_("Keep %1%"), local_percent),
+                    callback = function()
+                        self.reading_progress_manager:keepLocalProgress(result)
+                    end,
+                },
+            },
+        }
+    end
 
     local dialog = ConfirmBox:new({
-        text = T(
-            _("Go to latest location %1% from Grimmory?"),
-            tostring(progress.end_progress)
-        ),
+        text = text,
+        ok_text = T(_("Go to %1%"), remote_percent),
+        -- Cancel (and tapping outside) decides nothing; we ask again later.
+        cancel_text = _("Later"),
+        other_buttons = other_buttons,
+        flush_events_on_show = true,
         ok_callback = function()
-            self.reading_progress_manager:applyProgress(progress)
+            self.reading_progress_manager:acceptRemoteProgress(result)
         end,
     })
 

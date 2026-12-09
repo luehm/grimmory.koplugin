@@ -751,6 +751,116 @@ function GrimmoryLocalRepository:getBookSyncTimestamp(book_id, sync_type)
     return true, timestamp
 end
 
+---@param percent any
+---@param page any
+---@param xpointer any
+---@return ReadingSessionProgress | nil
+local function base_side(percent, page, xpointer)
+    if percent == nil and page == nil and xpointer == nil then
+        return nil
+    end
+
+    return {
+        end_progress = tonumber(percent),
+        end_page = tonumber(page),
+        end_xpointer = xpointer,
+    }
+end
+
+---Last position this device and Grimmory agreed on for a book.
+---@param book_id number
+---@return boolean ok
+---@return ProgressBase | nil base
+function GrimmoryLocalRepository:getProgressBase(book_id)
+    local ok, result = with_database(
+        self.database_path,
+        function(conn)
+            local stmt = conn:prepare([[
+                SELECT
+                    local_progress, local_page, local_xpointer,
+                    remote_progress, remote_page, remote_xpointer
+                FROM book_progress_base
+                WHERE book_id = ?
+            ]])
+
+            stmt:bind(book_id)
+            local row = stmt:step()
+            stmt:close()
+
+            if row == nil then
+                return nil
+            end
+
+            return {
+                local_side = base_side(row[1], row[2], row[3]),
+                remote_side = base_side(row[4], row[5], row[6]),
+            }
+        end
+    )
+
+    if not ok then
+        logger:err("Failed to get progress base:", book_id, "-", result)
+        return false, nil
+    end
+
+    return true, result
+end
+
+---@param book_id number
+---@param local_side ReadingSessionProgress | nil
+---@param remote_side ReadingSessionProgress | nil
+---@return boolean ok
+function GrimmoryLocalRepository:setProgressBase(book_id, local_side, remote_side)
+    local_side = local_side or {}
+    remote_side = remote_side or {}
+
+    local ok, message = with_database(
+        self.database_path,
+        function(conn)
+            local stmt = conn:prepare([[
+                INSERT INTO book_progress_base
+                    (
+                        book_id,
+                        local_progress, local_page, local_xpointer,
+                        remote_progress, remote_page, remote_xpointer,
+                        updated_at
+                    )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (book_id)
+                DO UPDATE SET
+                    local_progress = excluded.local_progress,
+                    local_page = excluded.local_page,
+                    local_xpointer = excluded.local_xpointer,
+                    remote_progress = excluded.remote_progress,
+                    remote_page = excluded.remote_page,
+                    remote_xpointer = excluded.remote_xpointer,
+                    updated_at = excluded.updated_at
+            ]])
+
+            stmt:bind(
+                book_id,
+                local_side.end_progress,
+                local_side.end_page,
+                local_side.end_xpointer,
+                remote_side.end_progress,
+                remote_side.end_page,
+                remote_side.end_xpointer,
+                os.time()
+            )
+            stmt:step()
+            stmt:close()
+        end,
+        "rw"
+    )
+
+    if not ok then
+        logger:err("Failed to set progress base:", book_id, "-", message)
+        return false
+    end
+
+    return true
+end
+
 ---@param with_sessions boolean
 ---@param with_progress boolean
 ---@return number[] book_ids

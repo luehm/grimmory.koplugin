@@ -3,6 +3,8 @@ local http = require("socket.http")
 local https = require("ssl.https")
 local json = require("json")
 local ltn12 = require("ltn12")
+local socket = require("socket")
+local socketutil = require("socketutil")
 
 local PluginMetadata = require("grimmory/plugin_metadata")
 local GrimmoryLogger = require("grimmory/logger")
@@ -155,7 +157,18 @@ end
 ---@field private cached_access_token string
 ---@field private cached_refresh_token string
 ---@field private cached_token_expiry number
-local GrimmoryAPI = {}
+local GrimmoryAPI = {
+    -- Seconds a request may block waiting for the server / between chunks.
+    REQUEST_BLOCK_TIMEOUT = 10,
+    -- Seconds a whole (non-download) request may take.
+    REQUEST_TOTAL_TIMEOUT = 30,
+    DOWNLOAD_BLOCK_TIMEOUT = 15,
+    REACHABILITY_MAX_WAIT = 60,
+    REACHABILITY_INTERVAL = 3,
+    -- Injectable for tests.
+    clock = os.time,
+    sleep = function(seconds) socket.sleep(seconds) end,
+}
 
 function GrimmoryAPI:new(o)
     o = o or {}
@@ -234,6 +247,9 @@ end
 function GrimmoryAPI:rawRequest(method, uri, data, headers, sink)
     headers = headers or {}
 
+    -- Callers only pass a sink to stream large bodies (book downloads).
+    local is_download = sink ~= nil
+
     headers["User-Agent"] = getUserAgent()
 
     for key, value in pairs(self.settings:getExtraHeaders()) do
@@ -264,13 +280,29 @@ function GrimmoryAPI:rawRequest(method, uri, data, headers, sink)
     if sink == nil then
         sink = ltn12.sink.table(response_table)
     end
-    local _, code, _ = client.request({
+    -- Bound how long a request may block: an unreachable server (no route
+    -- yet, VPN still connecting) otherwise hangs on LuaSocket's 60s default.
+    -- Downloads get no total cap since books can be large.
+    if is_download then
+        socketutil:set_timeout(self.DOWNLOAD_BLOCK_TIMEOUT, -1)
+    else
+        socketutil:set_timeout(self.REQUEST_BLOCK_TIMEOUT, self.REQUEST_TOTAL_TIMEOUT)
+    end
+
+    local request_ok, _, code = pcall(client.request, {
         url = uri,
         method = method,
         headers = headers,
         source = source,
         sink = sink,
     })
+
+    socketutil:reset_timeout()
+
+    if not request_ok then
+        logger:err("Request failed:", method, uri, tostring(_))
+        return false, 0, tostring(_)
+    end
 
     local response_text = table.concat(response_table)
     local response = response_text
@@ -363,6 +395,43 @@ function GrimmoryAPI:request(method, path, data, headers, sink)
 
 
     return ok, code, response
+end
+
+---Wait until the Grimmory server answers at all. WiFi can report connected
+---before a VPN (e.g. NetBird) has a route to the server, so a single failed
+---request does not mean we are offline.
+---@param max_wait number | nil seconds to keep trying (default 60)
+---@param interval number | nil seconds between attempts (default 3)
+---@return boolean reachable
+function GrimmoryAPI:waitUntilReachable(max_wait, interval)
+    max_wait = max_wait or self.REACHABILITY_MAX_WAIT
+    interval = interval or self.REACHABILITY_INTERVAL
+
+    local uri = self:getUri("/api/v1/version")
+    local deadline = self.clock() + max_wait
+    local attempts = 0
+
+    while true do
+        attempts = attempts + 1
+
+        -- Unauthenticated on purpose: any HTTP status (even 401) proves the
+        -- server is reachable; only network failures (code 0) are retried.
+        local _, code = self:rawRequest("GET", uri)
+
+        if type(code) == "number" and code > 0 then
+            if attempts > 1 then
+                logger:info("Grimmory reachable after", attempts, "attempts")
+            end
+            return true
+        end
+
+        if self.clock() + interval > deadline then
+            logger:warn("Grimmory unreachable after", attempts, "attempts")
+            return false
+        end
+
+        self.sleep(interval)
+    end
 end
 
 function GrimmoryAPI:testConnection(base_uri, username, password)

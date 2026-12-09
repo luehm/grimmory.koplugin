@@ -49,6 +49,37 @@ function GrimmorySynchronize:pushBookProgress(book_id, callback)
         return
     end
 
+    -- Read Grimmory's position first: pushing blind is what used to
+    -- overwrite newer progress from other devices.
+    local reconcile_ok, result = self.reading_progress_manager:reconcile(progress.book_path)
+
+    if not reconcile_ok or result == nil then
+        logger:err("Could not reconcile progress, not pushing:", book_id)
+        callback({
+            state = "progress-failed",
+            book_path = progress.book_path,
+            book_md5 = progress.book_md5,
+        })
+        return
+    end
+
+    if result.action == "pull" or result.action == "conflict" then
+        -- Grimmory moved; the reader (or a closed-book pull) handles it.
+        logger:info("Remote progress differs, not pushing:", book_id, "-", result.action)
+        callback({
+            state = "progress-remote-" .. result.action,
+            book_path = progress.book_path,
+            book_md5 = progress.book_md5,
+        })
+        return
+    end
+
+    if result.action ~= "push" then
+        -- "none" or "adopt": already in agreement.
+        self.repository:updateBookSyncTimestamp(book_id, "progress", progress.end_time)
+        return
+    end
+
     logger:info("Synchronizing reading progress for:", book_id, ";", last_synced_at, "->", progress.end_time)
     local ok = self.reading_progress_manager:pushRemoteProgress(progress)
 
@@ -59,6 +90,8 @@ function GrimmorySynchronize:pushBookProgress(book_id, callback)
             book_md5 = progress.book_md5,
         })
 
+        -- Grimmory now stores exactly what we sent.
+        self.repository:setProgressBase(book_id, progress, progress)
         self.repository:updateBookSyncTimestamp(book_id, "progress", progress.end_time)
     else
         callback({
@@ -459,11 +492,7 @@ function GrimmorySynchronize:pullBookProgress(book_path)
         return
     end
 
-    local _, _, progress = self.reading_progress_manager:getRemoteProgressForBook(book_path)
-
-    if progress then
-        self.reading_progress_manager:applyProgress(progress)
-    end
+    self.reading_progress_manager:pullProgressForClosedBook(book_path)
 end
 
 function GrimmorySynchronize:downloadBook(book_id, download_path)
@@ -872,6 +901,11 @@ end
 
 ---@return boolean ok
 function GrimmorySynchronize:checkForHealthyServer()
+    if not self.api:waitUntilReachable() then
+        logger:err("Grimmory is unreachable, cannot sync")
+        return false
+    end
+
     local ok, version = self.api:getServerVersion()
 
     if not ok then

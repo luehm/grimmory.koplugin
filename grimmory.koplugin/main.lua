@@ -8,7 +8,6 @@ local T = require("ffi/util").template
 
 local Dispatcher = require("dispatcher")
 local FileManager = require("apps/filemanager/filemanager")
-local NetworkManager = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
 local Event = require("ui/event")
 local ReadCollection = require("readcollection")
@@ -208,11 +207,12 @@ end
 function Grimmory:onResume()
     logger:dbg("Device is resuming")
 
+    -- Record the current position first so the progress check sees it.
+    self.reading_recorder:onSessionStart()
+
     if self.settings:getSyncReadingProgress() then
         self:pullProgressForOpenBook()
     end
-
-    self.reading_recorder:onSessionStart()
 end
 
 function Grimmory:onPowerOff()
@@ -228,11 +228,12 @@ end
 function Grimmory:onReaderReady()
     logger:dbg("Document open and ready")
 
+    -- Record the current position first so the progress check sees it.
+    self.reading_recorder:onSessionStart()
+
     if self.settings:getSyncReadingProgress() then
         self:pullProgressForOpenBook()
     end
-
-    self.reading_recorder:onSessionStart()
 end
 
 function Grimmory:onPageUpdate(page)
@@ -339,18 +340,38 @@ function Grimmory:pullProgressForOpenBook()
 
     self.executor:background(
         function(run)
-            local ok, latest_progress = run(
+            local ok, result = run(
                 function()
-                    local _, _, latest_progress = self.reading_progress_manager:getNewerProgressForBook(book_path)
-                    return latest_progress
+                    -- WiFi may be up before the VPN / route to Grimmory is.
+                    if not self.api:waitUntilReachable() then
+                        error("Grimmory unreachable")
+                    end
+
+                    local reconcile_ok, result = self.reading_progress_manager:reconcile(book_path)
+
+                    if not reconcile_ok then
+                        error("Could not reconcile progress")
+                    end
+
+                    return result
                 end
             )
 
-            if not ok or not latest_progress then
+            if not ok or not result then
+                logger:info("Could not check Grimmory progress for open book:", book_path)
                 return
             end
 
-            self.dialog_manager:showApplyProgressConfirmation(latest_progress)
+            if result.action ~= "pull" and result.action ~= "conflict" then
+                return
+            end
+
+            -- The reader may have moved on to another book while we waited.
+            if self.ui == nil or self.ui.document == nil or self.ui.document.file ~= book_path then
+                return
+            end
+
+            self.dialog_manager:showApplyProgressConfirmation(result)
         end,
         self.settings:getSyncEnableWifi()
     )
@@ -368,19 +389,6 @@ function Grimmory:isReadyToSync()
     end
 
     return true
-end
-
-function Grimmory:isWifiConnected()
-    local ok, result = pcall(function()
-        return NetworkManager:isConnected()
-    end)
-
-    if not ok then
-        logger:err("Something went wrong checking wifi connectivity", result)
-        return true
-    end
-
-    return result
 end
 
 function Grimmory:onGrimmorySyncForegound()
@@ -442,15 +450,8 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book, seamless_relo
             return
         end
 
-        -- Run in the foreground, as something with background tasks and
-        -- network management causes Android devices to SIGABRT.
-        if not self:isWifiConnected() then
-            logger:err("Cannot sync without connectivity")
-            self.dialog_manager:toast(
-                _("Failed to Synchronize with Grimmory: No Connectivity")
-            )
-            return
-        end
+        -- Connectivity is checked (and WiFi optionally enabled) by the
+        -- executor in the foreground before it starts the subprocess.
 
         logger:info("Synchronizing to Grimmory")
 
@@ -591,9 +592,15 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book, seamless_relo
                 logger:err("Failed sync", result)
 
                 if verbose then
-                    self.dialog_manager:toast(
-                        _("Failed to Synchronize with Grimmory")
-                    )
+                    if result == "No connectivity" then
+                        self.dialog_manager:toast(
+                            _("Failed to Synchronize with Grimmory: No Connectivity")
+                        )
+                    else
+                        self.dialog_manager:toast(
+                            _("Failed to Synchronize with Grimmory")
+                        )
+                    end
                 end
             end
 
